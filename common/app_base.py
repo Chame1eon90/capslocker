@@ -570,8 +570,9 @@ class AppBase(ctk.CTk):
 
     def _do_update(self, num, url, size):
         cur = f"сборка {updater.BUILD}" if updater.BUILD else "собрана вручную"
+        volume = f" (~{max(1, size // 1048576)} МБ)" if size else ""
         if not messagebox.askyesno(APP_NAME, f"Доступна новая версия — сборка {num} (у тебя {cur}).\n\n"
-                                             f"Скачать (~{max(1, size // 1048576)} МБ) и перезапустить программу?"):
+                                             f"Скачать{volume} и перезапустить программу?"):
             return
         self._updating = True
         self.update_btn.configure(text="Скачиваю…", state="disabled")
