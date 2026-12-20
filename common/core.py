@@ -10,6 +10,8 @@ WoW-переводчик чата: русский <-> английский.
 • В окне программы можно писать на любом из двух языков — направление
   определяется само.
 """
+import hashlib
+import tempfile
 import json
 import os
 import re
@@ -453,6 +455,44 @@ class OnlineTranslator:
         return res
 
 
+def _model_open(req, timeout=12):
+    try:
+        return _fresh_open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except OSError:
+        if not urllib.request.getproxies():
+            raise
+        # A proxy can mutate the request before failing.
+        return _DIRECT.open(urllib.request.Request(req.full_url, headers={k: v for k, v in req.headers.items() if k.lower() != "proxy-authorization"}),
+                            timeout=timeout)
+
+
+def _model_json(url):
+    with _model_open(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=8) as r:
+        return json.load(r)
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _swap_model(src, dest, backup):
+    if os.path.isdir(dest):
+        os.rename(dest, backup)
+    try:
+        os.rename(src, dest)
+    except Exception:
+        if os.path.isdir(backup):
+            os.rename(backup, dest)
+        raise
+
+
+def _version(value):
+    return tuple(map(int, value.split(".")))
+
+
 class OfflineModel:
     """Одна офлайн-модель для одного направления (например, ru->en)."""
 
@@ -472,34 +512,40 @@ class OfflineModel:
                 return os.path.join(dirpath, name)
         return None
 
-    def is_installed(self):
-        return bool(os.path.isdir(self.dir)
-                    and self._find(self.dir, "model", want_dir=True)
-                    and self._find(self.dir, "sentencepiece.model"))
+    @classmethod
+    def _complete(cls, root):
+        model = cls._find(root, "model", want_dir=True)
+        sp = cls._find(root, "sentencepiece.model")
+        return bool(model and sp and os.path.getsize(sp) and all(
+            os.path.isfile(os.path.join(model, name)) and os.path.getsize(os.path.join(model, name))
+            for name in ("model.bin", "config.json", "shared_vocabulary.json")))
 
-    def candidate_urls(self):
-        name = f"translate-{self.src}_{self.tgt}-1_9.argosmodel"
-        urls = []
-        try:
-            with urllib.request.urlopen(MODEL_INDEX_URL, timeout=15) as r:
-                for p in json.loads(r.read().decode("utf-8")):
-                    if p.get("from_code") == self.src and p.get("to_code") == self.tgt:
-                        urls += p.get("links") or []
-                        name = os.path.basename(urls[0]) if urls else name
-                        break
-        except Exception:
-            log("index fetch failed")
-        urls += [
-            MODEL_FALLBACK_URLS[(self.src, self.tgt)],
-            f"http://argos-net.com/v1/{name}",
-            f"https://data.argosopentech.com/argospm/v1/{name}",
-        ]
-        seen, out = set(), []
-        for u in urls:
-            if u not in seen:
-                seen.add(u)
-                out.append(u)
-        return out
+    def is_installed(self):
+        return self._complete(self.dir)
+
+    def _version_at(self, root):
+        path = self._find(root, "metadata.json")
+        if not path:
+            raise ValueError("Нет описания модели Argos")
+        with open(path, encoding="utf-8") as f:
+            meta = json.load(f)
+        if (meta["from_code"], meta["to_code"]) != (self.src, self.tgt):
+            raise ValueError("Неверное направление перевода Argos")
+        return _version(meta["package_version"])
+
+    def _package(self):
+        packages = _model_json(MODEL_INDEX_URL)
+        return max((p for p in packages if p.get("from_code") == self.src
+                    and p.get("to_code") == self.tgt), key=lambda p: _version(p["package_version"]))
+
+    def candidate_urls(self, package):
+        urls = [u for u in package.get("links", []) if u.startswith("https://")]
+        if not urls and package["package_version"] == "1.9":
+            urls.append(MODEL_FALLBACK_URLS[(self.src, self.tgt)])
+        if not urls:
+            raise RuntimeError("В каталоге Argos нет ссылки на модель")
+        name = os.path.basename(urllib.parse.urlparse(urls[0]).path)
+        return list(dict.fromkeys([f"https://data.argosopentech.com/argospm/v1/{name}", *urls]))
 
     def _fetch(self, url, dest, progress, label):
         """Качает с докачкой: обрывы и зависания не страшны."""
@@ -510,16 +556,19 @@ class OfflineModel:
             if total and done >= total:
                 return
             headers = {"User-Agent": "Mozilla/5.0"}
-            if done:
-                headers["Range"] = f"bytes={done}-"
+            headers["Range"] = f"bytes={done}-{done + 8 * 1024 * 1024 - 1}"
             try:
                 req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=25) as r:
-                    if done and r.status != 206:
+                with _model_open(req, timeout=20) as r:
+                    if r.status == 206:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+                        if not match or int(match[1]) != done or not done <= int(match[2]) < int(match[3]):
+                            raise OSError("Сервер прислал неверный диапазон")
+                        end, total = int(match[2]) + 1, int(match[3])
+                    else:
                         done = 0
                         open(dest, "wb").close()
-                    length = int(r.headers.get("Content-Length") or 0)
-                    total = done + length if length else total
+                        end = total = int(r.headers.get("Content-Length") or 0)
                     with open(dest, "ab") as f:
                         got_any = False
                         while True:
@@ -534,54 +583,75 @@ class OfflineModel:
                                 progress(int(done * 100 / total), f"{label}: {mb} из {total // 1048576} МБ")
                             else:
                                 progress(-1, f"{label}: {mb} МБ")
-                    if got_any:
-                        stalls = 0
+                    if not got_any or (end and done != end):
+                        raise OSError("Сервер прервал передачу файла")
+                    stalls = 0
                     if not total or done >= total:
                         return
             except urllib.error.HTTPError as e:
                 if e.code == 416 and done:
-                    return
+                    os.remove(dest)
+                    total = 0
+                    continue
                 raise
             except Exception as e:
                 stalls += 1
                 log(f"download stall {stalls} at {done} bytes from {url}: {e!r}")
-                if done == 0 and stalls >= 2:
+                if done == 0:
                     raise RuntimeError("сервер не отвечает")
-                if stalls >= 6:
+                if stalls >= 3:
                     raise
                 progress(-1, f"{label}: связь оборвалась, продолжаю… ({done // 1048576} МБ)")
                 time.sleep(2)
 
-    def install_from_file(self, path):
-        if os.path.isdir(self.dir):
-            shutil.rmtree(self.dir, ignore_errors=True)
-        with zipfile.ZipFile(path) as z:
-            z.extractall(self.dir)
-        if not self.is_installed():
-            shutil.rmtree(self.dir, ignore_errors=True)
-            raise RuntimeError("Это не файл офлайн-модели.")
-        self._translator = None
+    def install_from_file(self, path, expected=None):
+        with tempfile.TemporaryDirectory(dir=DATA_DIR) as tmp:
+            src = os.path.join(tmp, "new")
+            with zipfile.ZipFile(path) as z:
+                z.extractall(src)
+            version = self._version_at(src)
+            if not self._complete(src) or (expected and version != expected):
+                raise RuntimeError("Неполная или неверная модель Argos")
+            with self._lock:
+                self._translator = self._sp = None
+                _swap_model(src, self.dir, os.path.join(tmp, "old"))
 
     def download(self, progress=lambda pct, msg: None, label=""):
-        tmp_zip = os.path.join(DATA_DIR, f"download_{self.src}_{self.tgt}.zip")
+        progress(-1, f"{label} — проверяю версию…")
+        installed = None
+        if self.is_installed():
+            try:
+                installed = self._version_at(self.dir)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        try:
+            package = self._package()
+            version = _version(package["package_version"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"Argos index: {e!r}")
+            if installed:
+                return None
+            package, version = {"package_version": "1.9"}, (1, 9)
+        if installed and installed >= version:
+            return False
+        tag = "_".join(map(str, version))
+        tmp_zip = os.path.join(DATA_DIR, f"download_{self.src}_{self.tgt}_{tag}.zip")
         errors = []
-        for url in self.candidate_urls():
-            progress(-1, f"{label}: подключаюсь к {urllib.parse.urlparse(url).netloc}…")
-            fetched = False
+        for url in self.candidate_urls(package):
+            host = urllib.parse.urlparse(url).netloc
+            progress(-1, f"{label} — подключаюсь к {host}…")
             try:
                 self._fetch(url, tmp_zip, progress, label)
-                fetched = True
-                progress(-1, f"{label}: распаковываю…")
-                self.install_from_file(tmp_zip)
-                os.remove(tmp_zip)
-                return
+                try:
+                    self.install_from_file(tmp_zip, version)
+                finally:
+                    if os.path.exists(tmp_zip):
+                        os.remove(tmp_zip)
+                return True
             except Exception as e:
-                log(f"download from {url} failed: {e!r}")
-                errors.append(f"{urllib.parse.urlparse(url).netloc}: {e}")
-                # битый или пустой файл — удаляем, чтобы не докачивать мусор
-                if os.path.exists(tmp_zip) and (fetched or os.path.getsize(tmp_zip) == 0):
-                    os.remove(tmp_zip)
-        raise RuntimeError("не получилось ни с одного сервера:\n" + "\n".join(errors))
+                log(f"Argos {host}: {e!r}")
+                errors.append(f"{host}: {e}")
+        raise RuntimeError("\n".join(errors))
 
     def _load(self):
         if self._translator is not None:
@@ -627,11 +697,13 @@ WHISPER_CMD = re.compile(r"^(/(?:w|whisper|t|tell|ш)\s+\S+\s+)(.*)$", re.S | re
 
 # ---------------------------------------------------------------- Tencent HY-MT
 
-HYMT_FILE = "HY-MT1.5-1.8B-Q4_K_M.gguf"
+HYMT_SIZE = 1348432160
+HYMT_SHA = "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942"
+HYMT_FILE = "Hy-MT3-1.8B-Q4_K_M.gguf"
 HYMT_URLS = [
-    f"https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/{HYMT_FILE}",
-    f"https://hf-mirror.com/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/{HYMT_FILE}",
-    f"https://modelscope.cn/models/Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF/resolve/master/{HYMT_FILE}",
+    f"https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/{HYMT_FILE}",
+    f"https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/{HYMT_FILE}",
+    f"https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/{HYMT_FILE}",
 ]
 LANG_NAMES = {"en": "English", "ru": "Russian"}
 
@@ -671,11 +743,13 @@ def _kill_on_close_job():
 
 
 class HyMTModel:
-    """Качественная офлайн-модель Tencent HY-MT1.5 (1.8B), переводит в обе стороны."""
+    """Качественная офлайн-модель Tencent Hy-MT3 (1.8B), переводит в обе стороны."""
 
     def __init__(self):
         self.dir = os.path.join(DATA_DIR, "hymt")
-        self.path = os.path.join(self.dir, HYMT_FILE)
+        self.target = os.path.join(self.dir, HYMT_FILE)
+        self.legacy = os.path.join(self.dir, "HY-MT1.5-1.8B-Q4_K_M.gguf")
+        self.path = self.target if self.current() else self.legacy
         self.proc = None
         self.port = None
         self._lock = threading.Lock()
@@ -684,57 +758,53 @@ class HyMTModel:
     def is_installed(self):
         return os.path.isfile(self.path) and os.path.getsize(self.path) > 500 * 1048576
 
-    def install_from_file(self, path, progress=lambda pct, msg: None):
-        if not path.lower().endswith(".gguf"):
-            raise RuntimeError("Нужен файл .gguf")
-        if os.path.getsize(path) < 500 * 1048576:
-            raise RuntimeError("Файл слишком маленький — похоже, скачался не до конца.")
-        self.stop()
-        os.makedirs(self.dir, exist_ok=True)
-        if os.path.abspath(path) != os.path.abspath(self.path):
-            total = os.path.getsize(path)
-            done = 0
-            tmp = self.path + ".part"
-            with open(path, "rb") as src, open(tmp, "wb") as dst:
-                while True:
-                    buf = src.read(8 * 1048576)
-                    if not buf:
-                        break
-                    dst.write(buf)
-                    done += len(buf)
-                    progress(int(done * 100 / total), f"Копирую модель: {done // 1048576} из {total // 1048576} МБ")
-            os.replace(tmp, self.path)
+    def current(self):
+        return os.path.isfile(self.target) and os.path.getsize(self.target) == HYMT_SIZE
 
-    def download(self, progress=lambda pct, msg: None, label="Модель HY-MT"):
+    def _activate(self, tmp):
+        if os.path.getsize(tmp) != HYMT_SIZE or _sha256(tmp) != HYMT_SHA:
+            raise ValueError(f"Файл не прошёл проверку. Нужен {HYMT_FILE}")
+        with self._lock:
+            self.stop()
+            if os.path.abspath(tmp) != os.path.abspath(self.target):
+                os.replace(tmp, self.target)
+            self.path = self.target
+
+    def install_from_file(self, path, progress=lambda pct, msg: None):
         os.makedirs(self.dir, exist_ok=True)
-        tmp = self.path + ".part"
+        progress(-1, "Проверяю Hy-MT3…")
+        if os.path.abspath(path) == os.path.abspath(self.target):
+            self._activate(path)
+            return
+        with tempfile.TemporaryDirectory(dir=self.dir) as tmp:
+            copy = os.path.join(tmp, HYMT_FILE)
+            shutil.copyfile(path, copy)
+            self._activate(copy)
+
+    def download(self, progress=lambda pct, msg: None, label="Модель Hy-MT3"):
+        os.makedirs(self.dir, exist_ok=True)
+        progress(-1, "Проверяю Hy-MT3…")
+        if self.current() and _sha256(self.target) == HYMT_SHA:
+            return False
+        tmp = self.target + ".part"
         errors = []
         for url in HYMT_URLS:
-            progress(-1, f"{label}: подключаюсь к {urllib.parse.urlparse(url).netloc}…")
+            host = urllib.parse.urlparse(url).netloc
+            progress(-1, f"{label} — подключаюсь к {host}…")
             try:
-                OfflineModel._fetch(None, url, tmp, progress, label)
-                if os.path.getsize(tmp) < 500 * 1048576:
-                    raise RuntimeError("скачался не тот файл")
-                with open(tmp, "rb") as f:
-                    if f.read(4) != b"GGUF":
-                        raise RuntimeError("скачался не тот файл")
-                self.stop()
-                os.replace(tmp, self.path)
-                return
-            except Exception as e:
-                log(f"hymt download from {url} failed: {e!r}")
-                errors.append(f"{urllib.parse.urlparse(url).netloc}: {e}")
+                if not os.path.exists(tmp) or os.path.getsize(tmp) != HYMT_SIZE:
+                    OfflineModel._fetch(None, url, tmp, progress, label)
                 try:
-                    if os.path.exists(tmp):
-                        with open(tmp, "rb") as f:
-                            head = f.read(4)
-                        if head != b"GGUF":
-                            os.remove(tmp)
-                except Exception:
-                    pass
-        raise RuntimeError("не получилось ни с одного сервера:\n" + "\n".join(errors))
+                    self._activate(tmp)
+                except ValueError:
+                    os.remove(tmp)
+                    raise
+                return True
+            except Exception as e:
+                log(f"Hy-MT3 {host}: {e!r}")
+                errors.append(f"{host}: {e}")
+        raise RuntimeError("\n".join(errors))
 
-    # ---- локальный сервер llama.cpp
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
 
@@ -812,9 +882,12 @@ class HyMTModel:
         self.start()
         prompt = (f"Translate the following segment into {LANG_NAMES[tgt]}, "
                   f"without additional explanation.\n\n{text}")
+        if self.path == self.target and any(is_protected(w) for w in WORD_RE.findall(text)):
+            prompt = (f"Translate the following segment into {LANG_NAMES[tgt]}, without additional explanation. "
+                      f"Context: multiplayer game chat.\n\n{text}")
         body = json.dumps({
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.7, "top_k": 20, "top_p": 0.6, "repeat_penalty": 1.05,
+            "temperature": 0 if self.path == self.target else 0.7, "top_k": 20, "top_p": 0.6, "repeat_penalty": 1.05,
             "max_tokens": 300, "stream": False,
         }).encode("utf-8")
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions", data=body,
@@ -1384,6 +1457,8 @@ class SpellChecker:
 
 # ---------------------------------------------------------------- офлайн-проверка ошибок
 
+SAGE_RELEASE = "https://api.github.com/repos/Chame1eon90/capslocker/releases/tags/models"
+SAGE_ORIGINAL = "b2044efb2ef15feb327867fbf6ec90bffa54ffe8f118b711f0ec10146cc09b79"
 SAGE_URL = "https://github.com/Chame1eon90/capslocker/releases/download/models/sage-ru-ct2-int8.zip"
 WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+(?:[-'][A-Za-zА-Яа-яЁё]+)*")
 
@@ -1409,34 +1484,57 @@ class OfflineSpeller:
         self._dicts = {}
 
     # ---- модель SAGE
-    def sage_installed(self):
-        return all(os.path.exists(os.path.join(self.dir, f)) for f in ("model.bin", "tokenizer.json"))
+    @staticmethod
+    def _complete(root):
+        return all(os.path.isfile(os.path.join(root, f)) and os.path.getsize(os.path.join(root, f))
+                   for f in ("model.bin", "tokenizer.json", "config.json", "shared_vocabulary.json"))
 
-    def install_from_file(self, path):
-        tmp = self.dir + "_tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
-        with zipfile.ZipFile(path) as z:
-            z.extractall(tmp)
-        src = tmp
-        for root, dirs, files in os.walk(tmp):
-            if "model.bin" in files:
-                src = root
-                break
-        if not os.path.exists(os.path.join(src, "model.bin")):
-            shutil.rmtree(tmp, ignore_errors=True)
-            raise RuntimeError("Это не файл модели проверки ошибок.")
-        self.unload()
-        shutil.rmtree(self.dir, ignore_errors=True)
-        shutil.move(src, self.dir)
-        shutil.rmtree(tmp, ignore_errors=True)
+    def sage_installed(self):
+        return self._complete(self.dir)
+
+    def install_from_file(self, path, digest=None):
+        with tempfile.TemporaryDirectory(dir=DATA_DIR) as tmp:
+            with zipfile.ZipFile(path) as z:
+                z.extractall(os.path.join(tmp, "new"))
+            src = next((root for root, _, _ in os.walk(tmp) if self._complete(root)), None)
+            if not src:
+                raise RuntimeError("Неполная модель SAGE")
+            with open(os.path.join(src, ".archive-sha256"), "w", encoding="ascii") as f:
+                f.write(digest or _sha256(path))
+            with self._lock:
+                self._tr = self._tok = None
+                _swap_model(src, self.dir, os.path.join(tmp, "old"))
 
     def download(self, progress=lambda pct, msg: None, label="Модель SAGE"):
-        tmp = os.path.join(DATA_DIR, "download_sage.zip")
-        progress(-1, f"{label}: подключаюсь к github.com…")
-        OfflineModel._fetch(None, SAGE_URL, tmp, progress, label)
-        progress(-1, f"{label}: распаковываю…")
+        progress(-1, "Проверяю версию SAGE…")
         try:
-            self.install_from_file(tmp)
+            asset = next(a for a in _model_json(SAGE_RELEASE)["assets"]
+                         if a["name"] == "sage-ru-ct2-int8.zip")
+            digest = (asset.get("digest") or "").removeprefix("sha256:")
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("Нет контрольной суммы SAGE")
+        except (OSError, ValueError, KeyError, TypeError, StopIteration) as e:
+            log(f"SAGE release: {e!r}")
+            if self.sage_installed():
+                return None
+            digest = SAGE_ORIGINAL
+        if self.sage_installed():
+            try:
+                with open(os.path.join(self.dir, ".archive-sha256"), encoding="ascii") as f:
+                    if f.read().strip() == digest:
+                        return False
+            except FileNotFoundError:
+                # Сборки до 47 не записывали хеш архива.
+                if digest == SAGE_ORIGINAL and _sha256(os.path.join(self.dir, "model.bin")) == (
+                        "dfdeb22e86a9de074c4c763aed85ac37244f36f655e2b0d78716d5fa7d13ebe8"):
+                    return False
+        tmp = os.path.join(DATA_DIR, f"download_sage_{digest}.zip")
+        OfflineModel._fetch(None, SAGE_URL, tmp, progress, label)
+        try:
+            if _sha256(tmp) != digest:
+                raise ValueError("Архив SAGE не прошёл проверку")
+            self.install_from_file(tmp, digest)
+            return True
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -1602,7 +1700,7 @@ class Engine:
                 raise RuntimeError("Качественная модель не скачана.")
             out = self.hymt.translate(text, src, tgt)
             self.last_offline_use = time.time()
-            return out, "офлайн HY-MT"
+            return out, "офлайн Hy-MT3" if self.hymt.path == self.hymt.target else "офлайн HY-MT1.5"
         model = self.offline[(src, tgt)]
         if not model.is_installed():
             raise RuntimeError("Быстрые офлайн-модели не скачаны.")
