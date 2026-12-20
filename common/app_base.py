@@ -37,7 +37,7 @@ ORANGE = "#e69a4c"
 
 IS_MAC = sys.platform == "darwin"
 FONT = "Helvetica Neue" if IS_MAC else "Segoe UI"
-HAS_QUALITY = not IS_MAC   # качественная модель (Tencent HY-MT) есть только в версии для Windows
+HAS_QUALITY = not IS_MAC   # качественная модель (Tencent Hy-MT3) есть только в версии для Windows
 
 
 def K(text):
@@ -430,7 +430,7 @@ class AppBase(ctk.CTk):
 
         self.model_rows = {}
         for key, title, sub in (("fast", "Быстрая · Argos", "~200 МБ, мгновенно"),
-                                *([("quality", "Качественная · Tencent HY-MT", "~1,1 ГБ, точнее, медленнее")]
+                                *([("quality", "Качественная · Tencent Hy-MT3", "~1,35 ГБ, точнее, медленнее")]
                                   if HAS_QUALITY else []),
                                 ("sage", "Проверка ошибок · SAGE (Сбер)", "~100 МБ, русский: опечатки и запятые")):
             r = ctk.CTkFrame(foot, fg_color="transparent")
@@ -851,7 +851,10 @@ class AppBase(ctk.CTk):
             if ready[key]:
                 dot.configure(text_color=GREEN if active else MUTED)
                 lab.configure(text=("установлена · используется" if active else "установлена"))
-                btn.configure(text="Обновить", state="disabled" if self.downloading else "normal")
+                legacy = key == "quality" and not self.engine.hymt.current()
+                if legacy:
+                    lab.configure(text="Установлена 1.5 · доступна 3")
+                btn.configure(text="Обновить" if legacy else "Проверить", state="disabled" if self.downloading else "normal")
             else:
                 dot.configure(text_color=RED if active else MUTED)
                 lab.configure(text=sub + (" · не скачана" if active else ""))
@@ -1297,7 +1300,7 @@ class AppBase(ctk.CTk):
                             self.ui("progress", pct / 100 if pct >= 0 else None)
                             self.set_status(msg, BLUE)
                         self.engine.hymt.install_from_file(p, prog)
-                        done.append("HY-MT")
+                        done.append("Hy-MT3")
                     except Exception as e:
                         log("install gguf failed: " + traceback.format_exc())
                         self.ui("error", f"Не удалось установить {os.path.basename(p)}:\n{e}")
@@ -1333,29 +1336,31 @@ class AppBase(ctk.CTk):
         def work():
             try:
                 if which == "sage":
-                    def prog(pct, msg):
-                        if pct >= 0:
-                            self.ui("progress", pct / 100)
-                        self.set_status(msg + (f" ({pct}%)" if pct >= 0 else ""), BLUE)
-                    self.engine.offline_speller.download(prog, "Модель SAGE")
-                    self.set_status("Офлайн-проверка ошибок готова ✔", GREEN)
+                    items = [(self.engine.offline_speller, "SAGE")]
                 elif which == "quality":
-                    def prog(pct, msg):
-                        if pct >= 0:
-                            self.ui("progress", pct / 100)
-                        self.set_status(msg + (f" ({pct}%)" if pct >= 0 else ""), BLUE)
-                    self.engine.hymt.download(prog, "Модель HY-MT")
-                    self.set_status("Качественная модель готова ✔", GREEN)
+                    items = [(self.engine.hymt, "Hy-MT3")]
                 else:
-                    labels = {("ru", "en"): "Модель RU→EN", ("en", "ru"): "Модель EN→RU"}
-                    items = list(self.engine.offline.items())
-                    for i, (key, model) in enumerate(items):
-                        def prog(pct, msg, i=i):
-                            if pct >= 0:
-                                self.ui("progress", (i + pct / 100) / len(items))
-                            self.set_status(msg + (f" ({pct}%)" if pct >= 0 else ""), BLUE)
-                        model.download(prog, labels[key])
-                    self.set_status("Быстрые модели готовы ✔", GREEN)
+                    items = [(model, f"Argos {src.upper()}→{tgt.upper()}")
+                             for (src, tgt), model in self.engine.offline.items()]
+                results, failures = [], []
+                for i, (model, label) in enumerate(items):
+                    def prog(pct, msg, i=i):
+                        if pct >= 0:
+                            self.ui("progress", (i + pct / 100) / len(items))
+                        self.set_status(msg + (f" ({pct}%)" if pct >= 0 else ""), BLUE)
+                    try:
+                        changed = model.download(prog, label)
+                        results.append(changed)
+                    except Exception as exc:
+                        failures.append(f"{label} — {exc}")
+                if failures:
+                    raise RuntimeError("\n".join(failures))
+                if None in results:
+                    self.set_status("Не удалось проверить все версии. Установленные модели сохранены.", ORANGE)
+                elif any(results):
+                    self.set_status("Модели обновлены ✔", GREEN)
+                else:
+                    self.set_status("Установлена актуальная версия ✔", GREEN)
             except Exception as e:
                 log("download failed: " + traceback.format_exc())
                 self.set_status("Не удалось скачать модель", RED)
@@ -1369,8 +1374,8 @@ class AppBase(ctk.CTk):
                                      "Варианты:\n"
                                      "• включи VPN и нажми «Скачать» ещё раз (докачает с того же места);\n"
                                      "• или скачай файл через браузер и нажми «Из файла»:\n"
-                                     "  huggingface.co/tencent/HY-MT1.5-1.8B-GGUF\n"
-                                     "  файл HY-MT1.5-1.8B-Q4_K_M.gguf" % e)
+                                     "  huggingface.co/tencent/Hy-MT3-1.8B-GGUF\n"
+                                     "  файл Hy-MT3-1.8B-Q4_K_M.gguf" % e)
                 else:
                     self.ui("error", "Не удалось скачать модели:\n%s\n\n"
                                      "Сервер моделей может не открываться из России. Варианты:\n"
