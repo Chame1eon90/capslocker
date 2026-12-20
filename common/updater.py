@@ -5,14 +5,17 @@
 Сборки берутся из Releases публичного репозитория. Номер текущей сборки записан
 в build_info.py (его заполняет GitHub при сборке; при ручной сборке там 0).
 """
+import http.client
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 
 try:
@@ -50,6 +53,27 @@ def _num(tag):
 
 def latest(timeout=10):
     """Последняя сборка для этой системы: (номер, ссылка на архив, размер) или None."""
+    try:
+        return _latest_api(timeout)
+    except (OSError, http.client.HTTPException, ValueError):
+        # github.com может быть доступен даже при обрыве TLS на api.github.com.
+        root = f"https://github.com/{REPO}/releases"
+        headers = {"User-Agent": UA["User-Agent"]}
+        with _open(urllib.request.Request(root + "/latest", headers=headers), timeout=timeout) as r:
+            match = re.fullmatch(re.escape(root) + r"/tag/build-([0-9]+)", r.geturl())
+            if not match:
+                raise ValueError("GitHub не вернул страницу выпуска Capslocker.")
+            num = int(match[1])
+        path = f"/{REPO}/releases/download/build-{num}/{asset_name()}"
+        assets = f"{root}/expanded_assets/build-{num}"
+        with _open(urllib.request.Request(assets, headers=headers), timeout=timeout) as r:
+            html = r.read().decode("utf-8")
+        if f'href="{path}"' not in html:
+            raise RuntimeError(f"Архив сборки {num} для этой системы пока недоступен.")
+        return num, "https://github.com" + path, 0
+
+
+def _latest_api(timeout):
     # GitHub сортирует релизы по названию как по тексту («build-9» раньше «build-10»),
     # поэтому берём весь список (до 3 страниц) и сравниваем номера как числа
     releases = []
@@ -75,6 +99,19 @@ def latest(timeout=10):
 
 
 def download(url, dest, progress=lambda pct, msg: None, timeout=30):
+    for attempt in range(3):
+        try:
+            return _download_once(url, dest, progress, timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLEOFError,
+                http.client.IncompleteRead):
+            if attempt == 2:
+                raise
+            progress(0, "Соединение прервано, повторяю загрузку")
+
+
+def _download_once(url, dest, progress, timeout):
     req = urllib.request.Request(url, headers={"User-Agent": "Capslocker-updater"})
     with _open(req, timeout=timeout) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
@@ -87,6 +124,8 @@ def download(url, dest, progress=lambda pct, msg: None, timeout=30):
             done += len(chunk)
             if total:
                 progress(int(done * 100 / total), f"Скачиваю обновление: {done // 1048576} из {total // 1048576} МБ")
+        if total and done != total:
+            raise ConnectionError("Архив обновления скачан не полностью.")
 
 
 def can_self_update():
